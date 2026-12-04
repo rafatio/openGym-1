@@ -120,6 +120,7 @@ imported. When you change one side, change the other in the same pull request:
 | `lib/glyphs.js` | `api/coach/core/glyphs.js` | `lib/coach-parity.test.js` |
 | `lib/nudge.js` | `api/nudge.js` | mirrored cases in `lib/nudge.test.js` and `api/test/nudge.test.js` |
 | `lib/queue.js` | `api/queue.js` | mirrored cases in `lib/queue.test.js` and `api/test/queue.test.js` |
+| `lib/fit-export.js` (the container: `encodeFit`, `fitCrc`) | `api/integrations/fit.js` | `lib/fit-parity.test.js` compares their bytes |
 
 The last two have no test that compares the code itself, so a change on one side only is not
 caught automatically.

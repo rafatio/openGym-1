@@ -10,7 +10,33 @@ import os from 'node:os';
 import path from 'node:path';
 
 const { createIntegrations, OAUTH_STATE_MS } = await import('../integrations/index.js');
-const { activityFor, sportOf, localTime, AUTHORIZE_URL, TOKEN_URL, ACTIVITY_URL } = await import('../integrations/providers/strava.js');
+const { activityFor, sportOf, localTime, AUTHORIZE_URL, TOKEN_URL, ACTIVITY_URL, UPLOAD_URL } = await import('../integrations/providers/strava.js');
+const { strengthFit } = await import('../integrations/providers/strava-fit.js');
+const { fitCrc, FIT_EPOCH_OFFSET } = await import('../integrations/fit.js');
+
+// Reads a FIT file back into { global: [fields by number] }, checking both CRCs.
+function readFit(bytes) {
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const hs = bytes[0], size = v.getUint32(4, true);
+  assert.equal(String.fromCharCode(...bytes.slice(8, 12)), '.FIT');
+  assert.equal(v.getUint16(12, true), fitCrc(bytes.subarray(0, 12)), 'header CRC');
+  assert.equal(v.getUint16(hs + size, true), fitCrc(bytes.subarray(0, hs + size)), 'file CRC');
+  const defs = [], out = {};
+  for (let p = hs; p < hs + size;) {
+    const h = bytes[p++], local = h & 0x0F;
+    if (h & 0x40) {
+      const global = v.getUint16(p + 2, true), n = bytes[p + 4];
+      p += 5;
+      defs[local] = { global, fields: Array.from({ length: n }, (_, i) => ({ num: bytes[p + i * 3], size: bytes[p + i * 3 + 1] })) };
+      p += n * 3;
+    } else {
+      const f = {};
+      for (const d of defs[local].fields) { f[d.num] = d.size === 1 ? bytes[p] : d.size === 2 ? v.getUint16(p, true) : v.getUint32(p, true); p += d.size; }
+      (out[defs[local].global] ||= []).push(f);
+    }
+  }
+  return out;
+}
 const { workoutPayload } = await import('../integrations/events.js');
 
 const SECRET = 'b'.repeat(64);
@@ -19,9 +45,10 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gym-strava-'));
 
 // A pretend Strava: the token endpoint and the activity endpoint, with switches for refusals.
 function strava() {
-  const s = { calls: [], activities: [], codes: new Map([['good', 'r1']]), refresh: new Map([['r1', true]]), access: new Set(), n: 0, activityStatus: 201 };
+  const s = { calls: [], activities: [], uploads: [], codes: new Map([['good', 'r1']]), refresh: new Map([['r1', true]]), access: new Set(), n: 0, activityStatus: 201 };
   s.fetchFn = async (url, { method, headers, body }) => {
-    const form = Object.fromEntries(new URLSearchParams(body));
+    const file = body instanceof FormData ? new Uint8Array(await body.get('file').arrayBuffer()) : null;
+    const form = body instanceof FormData ? Object.fromEntries([...body].filter(([k]) => k !== 'file')) : Object.fromEntries(new URLSearchParams(body));
     s.calls.push({ url, method, form, auth: headers.Authorization || null });
     const reply = (status, data) => ({ status, json: async () => data });
     if (url === TOKEN_URL) {
@@ -37,10 +64,11 @@ function strava() {
         return reply(200, { access_token: a, refresh_token: form.refresh_token, expires_at: Math.floor(Date.now() / 1000) + 21600 });
       }
     }
-    if (url === ACTIVITY_URL) {
+    if (url === ACTIVITY_URL || url === UPLOAD_URL) {
       const tok = (headers.Authorization || '').replace('Bearer ', '');
       if (!s.access.has(tok)) return reply(401, { message: 'Authorization Error' });
       if (s.activityStatus !== 201) return reply(s.activityStatus, {});
+      if (file) { s.uploads.push({ form, file }); return reply(201, { id_str: String(s.uploads.length), error: null, status: 'Your activity is still being processed.' }); }
       s.activities.push(form);
       return reply(201, { id: s.activities.length });
     }
@@ -151,8 +179,14 @@ test('a finished workout goes up once; strength follows the switch; an expired t
   // the access token is refused once: the refresh is used and the upload goes again
   s.access.clear();
   await h._outbox().run();
-  assert.equal(s.activities.length, 2);
-  assert.equal(s.activities[1].sport_type, 'WeightTraining');
+  assert.equal(s.activities.length, 1, 'strength goes up as a FIT file, not as a manual activity');
+  assert.equal(s.uploads.length, 1);
+  assert.equal(s.uploads[0].form.data_type, 'fit');
+  assert.equal(s.uploads[0].form.name, undefined, 'no name: Strava names it by the time of day, in your language');
+  assert.equal(s.uploads[0].form.external_id, 'opengym-w3.fit');
+  assert.ok(!/60 kg × 8/.test(s.uploads[0].form.description), 'the sets are in the file, not the text');
+  assert.doesNotMatch(s.uploads[0].form.description, /PRs: |Bench/, 'the sets are in the file, so the description lists no exercises');
+  assert.equal(s.uploads[0].form.description, 'Logged with openGym');
   assert.ok(s.calls.some(c => c.url === TOKEN_URL && c.form.grant_type === 'refresh_token'));
 });
 
@@ -193,4 +227,24 @@ test('the start is the wall clock of the device that finished it, without an off
   assert.equal(activityFor(workoutPayload({ ...w, tz: 'Europe/Vilnius' }, doc)).start_date_local, '2026-11-27T09:07:46');
   const old = activityFor(workoutPayload(w, doc)).start_date_local;
   assert.match(old, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/, 'without a zone: the server zone, still without an offset');
+});
+
+test('a strength workout as a FIT file: its working sets, named for Strava, in kg, at the local time (#1517)', () => {
+  const w = { ...workoutPayload(lifting, doc), startedAt: '2026-12-03T18:00:00.000Z', endedAt: '2026-12-03T19:00:00.000Z', timeZone: 'America/Sao_Paulo' };
+  const m = readFit(strengthFit(w));
+  const sets = m[225];
+  assert.equal(sets.length, 2, 'the warm-up is left out');
+  assert.deepEqual(sets.map(x => [x[3], x[4] / 16, x[7], x[8]]), [[8, 60, 0, 1], [7, 60, 0, 1]], 'bench press: benchPress/barbellBenchPress');
+  assert.equal(m[18][0][6], 20, 'session sub sport strength training');
+  assert.equal(m[18][0][7], 3600 * 1000);
+  const end = Date.parse('2026-12-03T19:00:00Z') / 1000 - FIT_EPOCH_OFFSET;
+  assert.equal(m[34][0][5] - end, -3 * 3600, 'local time three hours behind UTC');
+  assert.equal(m[20].length, 60, 'a record a minute, which Strava dates the activity from');
+  assert.equal(m[20][0][253], Date.parse('2026-12-03T18:00:00Z') / 1000 - FIT_EPOCH_OFFSET);
+  const lb = readFit(strengthFit({ ...w, unit: 'lb' }));
+  assert.ok(Math.abs(lb[225][0][4] / 16 - 60 * 0.45359237) < 0.1, 'pounds go in as kilograms');
+  assert.equal(strengthFit({ ...w, startedAt: null }), null, 'no start, no file');
+  assert.equal(strengthFit(workoutPayload(cardio, doc)), null, 'no lifting, no file');
+  const unknown = readFit(strengthFit({ ...w, exercises: [{ id: 'my-own', name: 'Mine', sets: [{ weight: 10, reps: 5 }] }] }));
+  assert.equal(unknown[225][0][7], 65534, 'an exercise of your own goes as unknown');
 });

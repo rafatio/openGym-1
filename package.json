@@ -1,5 +1,6 @@
 {
   "devDependencies": {
+    "@garmin/fitsdk": "^21.223.0",
     "js-yaml": "^4.1.0"
   }
 }

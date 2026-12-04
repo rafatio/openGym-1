@@ -253,6 +253,9 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Generated API docs are current
         run: node scripts/build-api-docs.mjs --check
+      # api/integrations/providers/fit-map.json is generated from catalogue/ and Garmin's exercise names.
+      - name: Strava's exercise map is current
+        run: node scripts/strava/build-fit-map.mjs --check
       - name: Coach core loads in plain node
         run: node api/scripts/check-core-loadable.mjs
       - name: Stats

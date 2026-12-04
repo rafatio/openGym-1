@@ -14,13 +14,18 @@
  *
  * The OAuth exchange (code → tokens) and the refresh go to www.strava.com; the upload is
  * POST /api/v3/activities (a manual activity: name, sport type, start, length, distance, a
- * description with every exercise and its sets). Tokens are sealed by the hub (crypto.js).
+ * description with every exercise and its sets), or for a strength session a FIT file to
+ * POST /api/v3/uploads, which gives Strava the sets and its muscle map (#1517, strava-fit.js).
+ * Tokens are sealed by the hub (crypto.js).
  * `fetchFn` is the network, injectable for the tests: (url, { method, headers, body }) →
  * { status, json() }. */
+
+import { strengthFit } from './strava-fit.js';
 
 export const AUTHORIZE_URL = 'https://www.strava.com/oauth/authorize';
 export const TOKEN_URL = 'https://www.strava.com/oauth/token';
 export const ACTIVITY_URL = 'https://www.strava.com/api/v3/activities';
+export const UPLOAD_URL = 'https://www.strava.com/api/v3/uploads';
 export const SCOPE = 'activity:write';
 const TIMEOUT_MS = 15_000;
 // Strava's own limits are 100 requests per 15 minutes and 1000 a day per application; the
@@ -73,9 +78,10 @@ function setText(s, unit) {
 
 /**
  * The activity for a workout (events.js workoutPayload), or null when there is nothing to send:
- * a strength-only workout with strength uploads off.
+ * a strength-only workout with strength uploads off. `setsInFile`: the lifting goes up in a FIT
+ * file, so the description keeps only the cardio and the note.
  */
-export function activityFor(w, { strength = false } = {}) {
+export function activityFor(w, { strength = false, setsInFile = false } = {}) {
   if (!w || typeof w !== 'object') return null;
   const exercises = Array.isArray(w.exercises) ? w.exercises : [];
   const cardio = exercises.filter(e => cardioOf(e).length);
@@ -93,12 +99,13 @@ export function activityFor(w, { strength = false } = {}) {
     : Math.round(cardioMin * 60);
   const unit = w.unit === 'lb' ? ' lb' : ' kg';
   const lines = [];
-  for (const e of asStrength ? exercises : cardio) {
-    const sets = (e.sets || []).filter(s => !s.warmup && (asStrength || isCardioSet(s)));
+  const listAll = asStrength && !setsInFile;
+  for (const e of listAll ? exercises : cardio) {
+    const sets = (e.sets || []).filter(s => !s.warmup && (listAll || isCardioSet(s)));
     if (sets.length) lines.push(`${e.name}: ${sets.map(s => setText(s, unit)).join(', ')}`);
   }
-  if (asStrength && w.totals?.volume) lines.push('', `Volume ${fmt(w.totals.volume)}${unit}, ${w.totals.sets} sets`);
-  if (Array.isArray(w.records) && w.records.length) lines.push(`PRs: ${w.records.map(r => r.name).join(', ')}`);
+  if (listAll && w.totals?.volume) lines.push('', `Volume ${fmt(w.totals.volume)}${unit}, ${w.totals.sets} sets`);
+  if (!setsInFile && Array.isArray(w.records) && w.records.length) lines.push(`PRs: ${w.records.map(r => r.name).join(', ')}`);
   if (w.note) lines.push('', w.note);
   lines.push('', 'Logged with openGym');
   const name = (w.name || (asStrength ? 'Strength training' : main?.name) || 'Workout').slice(0, 120);
@@ -107,7 +114,7 @@ export function activityFor(w, { strength = false } = {}) {
     sport_type: sport,
     start_date_local: w.startedAt ? localTime(Date.parse(w.startedAt), w.timeZone || SERVER_ZONE) : (w.date ? w.date + 'T12:00:00' : localTime(Date.now())),
     elapsed_time: Math.max(1, Math.round(elapsed)),
-    description: lines.join('\n').slice(0, DESC_MAX),
+    description: lines.join('\n').trim().slice(0, DESC_MAX),
     ...(trainer ? { trainer: 1 } : {}),
     ...(!asStrength && distanceKm > 0 ? { distance: Math.round(distanceKm * 1000) } : {}),
   };
@@ -122,6 +129,21 @@ async function call(fetchFn, url, body) {
   const t0 = Date.now();
   try {
     const r = await fetchFn(url, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' }, body: form(body), signal: ctrl.signal });
+    let data = null;
+    try { data = await r.json(); } catch { /* no body */ }
+    return { status: r.status, data, ms: Date.now() - t0 };
+  } finally { clearTimeout(tm); }
+}
+async function upload(fetchFn, token, fields, bytes) {
+  const fd = new FormData();
+  for (const [k, v] of Object.entries(fields)) fd.append(k, String(v));
+  fd.append('file', new Blob([bytes]), 'workout.fit');
+  const ctrl = new AbortController();
+  const tm = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+  tm.unref?.();
+  const t0 = Date.now();
+  try {
+    const r = await fetchFn(UPLOAD_URL, { method: 'POST', headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' }, body: fd, signal: ctrl.signal });
     let data = null;
     try { data = await r.json(); } catch { /* no body */ }
     return { status: r.status, data, ms: Date.now() - t0 };
@@ -225,7 +247,9 @@ export function stravaProvider({ env = process.env, fetchFn = globalThis.fetch, 
         const r = await refresh(reveal, reseal);
         return r.error || { ok: true, status: 200 };
       }
-      const act = activityFor(w, { strength: info.strength === 'on' });
+      const strength = info.strength === 'on';
+      const fit = strength ? strengthFit(w, { zone: SERVER_ZONE }) : null;
+      const act = activityFor(w, { strength, setsInFile: !!fit });
       if (!act) return { ok: true, status: 0, msg: 'Nothing to upload: strength workouts are off.' };
       let token = reveal('access');
       const exp = Number(reveal('expires')) || 0;
@@ -234,20 +258,25 @@ export function stravaProvider({ env = process.env, fetchFn = globalThis.fetch, 
         if (r.error) return r.error;
         token = r.access;
       }
+      // Strava answers an upload at once and makes the activity a few seconds later; the upload's
+      // own errors (a duplicate, a file it cannot read) come back in its `error` field.
+      const send = tok => (fit
+        ? upload(fetchFn, tok, { data_type: 'fit', description: act.description, trainer: 1, external_id: `opengym-${w.id}.fit` }, fit)
+        : authed(fetchFn, ACTIVITY_URL, tok, act));
       let res;
-      try { res = await authed(fetchFn, ACTIVITY_URL, token, act); }
+      try { res = await send(token); }
       catch { return { ok: false, retry: true, code: 'network', msg: 'Could not reach Strava.' }; }
       if (res.status === 401) {
         const r = await refresh(reveal, reseal);
         if (r.error) return r.error;
-        try { res = await authed(fetchFn, ACTIVITY_URL, r.access, act); }
+        try { res = await send(r.access); }
         catch { return { ok: false, retry: true, code: 'network', msg: 'Could not reach Strava.' }; }
       }
-      if (res.status === 201 || res.status === 200) return { ok: true, status: res.status, ms: res.ms };
+      if ((res.status === 201 || res.status === 200) && !res.data?.error) return { ok: true, status: res.status, ms: res.ms };
       if (res.status === 429) return { ok: false, retry: true, retryAfterMs: 15 * 60_000, status: 429, code: 'rate', msg: 'Strava says slow down, trying again in 15 minutes.' };
       if (res.status >= 500) return { ok: false, retry: true, status: res.status, code: 'http', msg: `Strava answered ${res.status}.` };
       if (res.status === 403 || res.status === 401) return { ok: false, retry: false, gone: true, status: res.status, code: 'reconnect', msg: 'Reconnect Strava: it no longer lets openGym upload.' };
-      return { ok: false, retry: false, status: res.status, code: 'http', msg: `Strava refused the activity (${res.status}).` };
+      return { ok: false, retry: false, status: res.status, code: 'http', msg: res.data?.error ? `Strava refused the activity: ${String(res.data.error).slice(0, 100)}` : `Strava refused the activity (${res.status}).` };
     },
   };
 }

@@ -225,7 +225,12 @@ as both of them expect.
 Finished workouts go up to Strava as activities, from your server, whichever device you logged
 them on: cardio as what it was (a treadmill or outdoor run, a ride, a row, the elliptical, the
 stairs), with its time and distance, and, if you switch on **Strength workouts too**, strength
-sessions as *Weight Training* with every exercise and set in the description. Upload only:
+sessions as *Weight Training* with every exercise and set (#1517). These go up as a FIT file, so
+Strava lists the exercises with their weight and reps and draws its muscle map. Strava names each
+exercise from Garmin's list, the closest match to the one in openGym (a lever seated leg curl
+shows as Leg Curl). An exercise of your own shows as an unnamed set. Strava titles these
+activities itself by the time of day, in your language (Morning Weight Training), and the
+description keeps only your note and any cardio. Upload only:
 nothing is read back from Strava. Idea by @workhardbekind (#478).
 
 An activity starts at the wall clock time of the device that finished the workout. A workout
